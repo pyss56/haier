@@ -1,0 +1,104 @@
+name: Release on master push
+
+on:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Explicit release version (e.g. 1.4.1); leave empty to bump patch"
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark as pre-release"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Package and release HACS component
+    if: "!contains(github.event.head_commit.message, '[skip ci]')"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch tags
+        run: git fetch --tags --force
+
+      - name: Compute version
+        id: calc
+        env:
+          EXPLICIT_VERSION: ${{ inputs.version }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, re, sys
+          manifest = "custom_components/haier/manifest.json"
+          with open(manifest, encoding="utf-8") as f:
+              data = json.load(f)
+          cur = data.get("version", "1.0.0")
+          explicit = (os.environ.get("EXPLICIT_VERSION") or "").strip()
+          if explicit:
+              version = explicit
+          else:
+              m = re.match(r"^(\d+)\.(\d+)\.(\d+)$", cur)
+              if m:
+                  version = f"{m.group(1)}.{m.group(2)}.{int(m.group(3)) + 1}"
+              else:
+                  version = cur
+          with open(manifest, "w", encoding="utf-8") as f:
+              data["version"] = version
+              json.dump(data, f, indent=2, ensure_ascii=False)
+              f.write("\n")
+          print(f"version={version}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+          EOF
+
+      - name: Commit version bump
+        env:
+          VERSION: ${{ steps.calc.outputs.version }}
+        run: |
+          if git diff --quiet -- custom_components/haier/manifest.json; then
+            echo "manifest version already $VERSION"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add custom_components/haier/manifest.json
+          git commit -m "chore: bump version to $VERSION [skip ci]"
+          git pull --rebase origin master
+          git push origin master
+
+      - name: Package component
+        run: |
+          find custom_components/haier -name "__pycache__" -type d -prune -exec rm -rf {} +
+          find custom_components/haier -name "*.pyc" -delete
+          cd custom_components
+          zip -r ../haier.zip haier
+          cd ..
+          sha256sum haier.zip > haier.zip.sha256
+          cat haier.zip.sha256
+
+      - name: Create release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ steps.calc.outputs.version }}
+          name: v${{ steps.calc.outputs.version }}
+          prerelease: ${{ inputs.prerelease || false }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            haier.zip
+            haier.zip.sha256
